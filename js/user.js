@@ -13,6 +13,7 @@ document.addEventListener('DOMContentLoaded', function() {
     const previewContainer = document.getElementById('previewContainer');
     const resultContainer = document.getElementById('resultContainer');
     const logoutBtn = document.getElementById('logoutBtn');
+    const token = localStorage.getItem('token');
     const uploadAvatar = document.getElementById('uploadAvatar');
     const currentTimeSpan = document.getElementById('currentTime');
     const videoBtn = document.getElementById('videoBtn');
@@ -44,23 +45,24 @@ document.addEventListener('DOMContentLoaded', function() {
         const avatar = localStorage.getItem('avatar');
         const avatarHTML = document.getElementById('page-avatar');
         const username = localStorage.getItem('username');
-        const token = localStorage.getItem('token');
         if(!avatar) {
             try {
-                const response = await fetch('http://localhost:8082/account/avatar/' + username, {
+                const { data } = await authFetch('http://localhost:8082/account/avatar/' + username, {
                     method: 'GET',
                     headers: {
-                        'Authorization': token,
                         'Content-Type': 'application/json'
                     }
                 });
-                const data = await response.json();
                 if (data.code != 1) {
                     throw new Error();
                 }
                 localStorage.setItem('avatar', data.data);
                 avatarHTML.src = data.data;
-            } catch (error) {}
+            } catch (error) {
+                if (error.message !== '认证已过期') {
+                    console.error('获取头像失败:', error);
+                }
+            }
         } else {
             avatarHTML.src = avatar;
         }
@@ -70,9 +72,8 @@ document.addEventListener('DOMContentLoaded', function() {
     if (logoutBtn) {
         logoutBtn.addEventListener('click', async function() {
             const username = localStorage.getItem('username');
-            const token = localStorage.getItem('token');
             try {
-                const response = await fetch('http://localhost:8082/account/logout/' + username, {
+                const response = await fetch('http://localhost:8082/account/logout', {
                     method: 'GET',
                     headers: {
                         'Authorization': token,
@@ -88,6 +89,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 window.location.replace('login.html');
             } catch (error) {
                 alert('登出失败：' + error.message);
+                window.location.replace('login.html');
             }
         });
     }
@@ -235,85 +237,95 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 
     let ws = null;
-    let mediaSource = null;
-    let sourceBuffer = null;
+    let canvas = null;
+    let ctx = null;
     
     async function startCameraAnalysis() {
         // 向服务器传输数据
         analyzeBtn.disabled = true;
         ws = io('http://localhost:5000'); // WebSocket监听地址
-        const resultHTML = `<video id="videoResElement" style='width: 300px;height: 300px' autoplay playsInline></video>`;
+        
+        // 使用canvas显示结果
+        const resultHTML = `<canvas id="resultCanvas" width="300" height="300" style="border: 1px solid #ddd;"></canvas>`;
         resultContainer.innerHTML = resultHTML;
-        const videoResEl = document.getElementById('videoResElement');
-    
-        // 创建MediaSource对象
-        mediaSource = new MediaSource();
-        videoResEl.src = URL.createObjectURL(mediaSource);
-        mediaSource.addEventListener('sourceopen', handleSourceOpen);
+        canvas = document.getElementById('resultCanvas');
+        ctx = canvas.getContext('2d');
     
         ws.on('connect', () => {
             console.log('WebSocket connection established');
-                    // 创建一个 MediaRecorder 实例
-                    const mediaRecorder = new MediaRecorder(stream, { mimeType: 'video/webm; codecs=vp8' });
-    
-                    mediaRecorder.ondataavailable = (event) => {
-                        if (event.data.size > 0 && ws.connected) {
-                            ws.emit('video_stream', event.data);
-                            console.log('video sent');
-                        }
-                    };
-    
-                    // 开始录制
-                    mediaRecorder.start(500); // 每 500ms 发送一次数据
-    
-            // 接收处理后的视频流
-            ws.on('processed_video', (data) => {
-                console.log('Received processed data');
-                console.log("byteLength: " + data.byteLength);
-                if (sourceBuffer) {
-                    try {
-                        if (sourceBuffer.updating) {
-                            // 如果SourceBuffer正在更新，等待它回到open状态
-                            sourceBuffer.addEventListener('updateend', () => {
-                                sourceBuffer.appendBuffer(data);
-                            });
-                        } else {
-                            sourceBuffer.appendBuffer(data);
-                        }
-                    } catch (e) {
-                        console.error('Error appending buffer:', e);
-                        if (e.name === 'QuotaExceededError') {
-                            // 如果是缓存满的问题，可以尝试结束当前buffer并创建新的
-                            sourceBuffer.abort();
-                            sourceBuffer = mediaSource.addSourceBuffer('video/webm; codecs=vp8');
-                            sourceBuffer.appendBuffer(data);
-                        }
+            
+            // 使用canvas捕获摄像头帧并发送
+            let isProcessing = false;  // 防止并发处理
+            
+            const sendFrame = () => {
+                if (!ws.connected || isProcessing) return;
+                
+                // 从video元素获取当前帧
+                const videoEl = document.getElementById('videoElement');
+                if (!videoEl) return;
+                
+                isProcessing = true;
+                
+                // 创建临时canvas来捕获帧（降低分辨率）
+                const tempCanvas = document.createElement('canvas');
+                tempCanvas.width = 320;  // 降低分辨率
+                tempCanvas.height = 320;
+                const tempCtx = tempCanvas.getContext('2d');
+                tempCtx.drawImage(videoEl, 0, 0, 320, 320);
+                
+                // 转换为JPEG并发送（降低质量）
+                tempCanvas.toBlob((blob) => {
+                    if (blob && ws.connected) {
+                        ws.emit('video_frame', blob);
+                        // console.log('frame sent, size:', blob.size);  // 减少日志
                     }
+                    isProcessing = false;  // 处理完成
+                }, 'image/jpeg', 0.7);  // 降低质量到70%
+            };
+            
+            // 每300ms发送一帧（降低频率）
+            const intervalId = setInterval(sendFrame, 300);
+            
+            // 接收处理后的图片
+            let frameCount = 0;
+            ws.on('processed_frame', (data) => {
+                frameCount++;
+                
+                // 每10帧打印一次日志
+                if (frameCount % 10 === 0) {
+                    console.log('Received 10 frames, last size:', data.byteLength);
                 }
+                
+                if (data.byteLength === 0) {
+                    return;
+                }
+                
+                // 将接收到的图片数据显示在canvas上
+                const blob = new Blob([data], { type: 'image/jpeg' });
+                const url = URL.createObjectURL(blob);
+                const img = new Image();
+                img.onload = () => {
+                    ctx.drawImage(img, 0, 0, 300, 300);
+                    URL.revokeObjectURL(url);
+                };
+                img.src = url;
+            });
+            
+            // 断开连接时清理定时器
+            ws.on('disconnect', () => {
+                clearInterval(intervalId);
             });
         });
     
         ws.on('disconnect', () => {
             console.log('WebSocket connection closed');
             analyzeBtn.disabled = false;
-            if (mediaSource) {
-                mediaSource.endOfStream();
-            }
         });
     
         ws.on('error', (error) => {
             console.error('WebSocket error:', error);
             analyzeBtn.disabled = false;
-            if (mediaSource) {
-                mediaSource.endOfStream();
-            }
         });
-    }
-    
-    function handleSourceOpen() {
-        console.log('MediaSource opened');
-        sourceBuffer = mediaSource.addSourceBuffer('video/webm; codecs=vp8');
-        console.log('source buffer created');
     }
 
     async function startAnalysis() {
@@ -327,37 +339,23 @@ document.addEventListener('DOMContentLoaded', function() {
             resultContainer.innerHTML = '<div class="loading">正在分析中，请稍候...</div>';
             analyzeBtn.disabled = true;
 
-            // 获取token
-            const token = localStorage.getItem('token');
-            let response;
-
             // 发送请求到后端API
+            let result;
             if(file.type.includes('image')) {
-                response = await fetch('http://localhost:8082/api/detect_image', {
+                const { data } = await authFetch('http://localhost:8082/api/detect_image', {
                     method: 'POST',
-                    headers: {
-                        'Authorization': token  // 添加认证头
-                    },
                     body: formData
                 });
+                result = data;
             }
             else if(file.type.includes('video')) {
-                response = await fetch('http://localhost:8082/api/detect_video', {
+                const { data } = await authFetch('http://localhost:8082/api/detect_video', {
                     method: 'POST',
-                    headers: {
-                        'Authorization': token  // 添加认证头
-                    },
                     body: formData
                 });
+                result = data;
             }
-            const result = await response.json();
             if (result.code != 1) {
-                if (response.status === 403) {
-                    // token失效，跳转到登录页
-                    localStorage.clear();
-                    window.location.replace('login.html');
-                    return;
-                }
                 throw new Error(`请求失败: ${result.msg}`);
             }
             displayResults(result);
@@ -374,16 +372,13 @@ document.addEventListener('DOMContentLoaded', function() {
                 username: username
             };
             
-            const historyResponse = await fetch('http://localhost:8082/history/save', {
+            const { data: historyResult } = await authFetch('http://localhost:8082/history/save', {
                 method: 'POST',
                 headers: {
-                    'Authorization': token,
                     'Content-Type': 'application/json'
                 },
                 body: JSON.stringify(historyData)
             });
-
-            const historyResult = await historyResponse.json();
             if (historyResult.code !== 1) {
                 console.error('保存历史记录失败:', historyResult.msg);
             }
@@ -504,22 +499,20 @@ document.addEventListener('DOMContentLoaded', function() {
     async function updatePoints() {
         try {
             const username = localStorage.getItem('username');
-            const token = localStorage.getItem('token');
             
-            const response = await fetch(`http://localhost:8082/points/update/${username}`, {
+            const { data: result } = await authFetch(`http://localhost:8082/points/update/${username}`, {
                 method: 'POST',
                 headers: {
-                    'Authorization': token,
                     'Content-Type': 'application/json'
                 }
             });
-
-            const result = await response.json();
             if (result.code !== 1) {
                 throw new Error(result.msg);
             }
         } catch (error) {
-            console.error('更新积分失败:', error);
+            if (error.message !== '认证已过期') {
+                console.error('更新积分失败:', error);
+            }
         }
     }
 

@@ -67,7 +67,7 @@ document.addEventListener('DOMContentLoaded', function() {
             const username = localStorage.getItem('username');
             const token = localStorage.getItem('token');
             try {
-                const response = await fetch('http://localhost:8082/account/logout/' + username, {
+                const response = await fetch('http://localhost:8082/account/logout', {
                     method: 'GET',
                     headers: {
                         'Authorization': token,
@@ -83,6 +83,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 window.location.replace('login.html');
             } catch (error) {
                 alert('登出失败：' + error.message);
+                window.location.replace('login.html');
             }
         });
     }
